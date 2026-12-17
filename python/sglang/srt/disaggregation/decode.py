@@ -3689,16 +3689,33 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 sampling_mask_logprobs = (
                     output_token_sampling_logprobs[:num_logprobs].cpu().numpy()
                 )
-            self.scheduler.batch_result_processor.commit_handoff_token(
-                req,
-                committed_output_id,
-                logprob_token_id=logprob_token_id,
-                logprob=logprob,
-                top_logprobs_val=top_logprobs_val,
-                top_logprobs_idx=top_logprobs_idx,
-                sampling_mask_idx=sampling_mask_idx,
-                sampling_mask_logprobs=sampling_mask_logprobs,
-            )
+            if req.beam_group is not None:
+                # Prefill already made this leader's first selection; the
+                # sampled token it sent is void. Replay the staged selection so
+                # the group's frontier, member rows and DAG start from exactly
+                # where prefill left them.
+                seed = self.metadata_buffers.get_beam_seed(idx)
+                if seed is None:
+                    prepare_abort(
+                        req,
+                        "PD beam request arrived without a handoff selection.",
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                    decode_req.kv_receiver.clear()
+                    decode_req.kv_receiver = None
+                    return
+                self.scheduler.beam_coordinator.restore_pd_seed(req, seed)
+            else:
+                self.scheduler.batch_result_processor.commit_handoff_token(
+                    req,
+                    committed_output_id,
+                    logprob_token_id=logprob_token_id,
+                    logprob=logprob,
+                    top_logprobs_val=top_logprobs_val,
+                    top_logprobs_idx=top_logprobs_idx,
+                    sampling_mask_idx=sampling_mask_idx,
+                    sampling_mask_logprobs=sampling_mask_logprobs,
+                )
         decode_req.req.cached_tokens = cached_tokens[0].item()
         # The prefill node already reported its prefix-cache hit in
         # cached_tokens[0]. Seed already_computed with it so that

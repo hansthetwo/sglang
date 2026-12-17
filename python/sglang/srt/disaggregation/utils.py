@@ -1006,6 +1006,67 @@ class MetadataBuffers:
         item_lens = [buf[0].nbytes for buf in bufs]
         return ptrs, data_lens, item_lens
 
+    # Beam candidates ride in the spare half of cached_tokens (slots 7-15) and
+    # in output_ids / output_token_logprobs_val, so a PD beam handoff adds no
+    # RDMA buffer and leaves get_buf_infos untouched. Slot map:
+    #   7=num_survivors 8=num_finished 9=beam_width
+    #   output_ids[1:1+width]              = next_tokens
+    #   output_token_logprobs_val[1:1+width] = new_cum_logprobs
+    # A prefill selection runs on a one-row frontier, so parent_idx is all
+    # zeros and the fin_* arrays are empty; decode rebuilds them from the
+    # counts above rather than shipping dead tensors.
+    BEAM_SEED_SLOTS = slice(7, 10)
+
+    def set_beam_seed(self, req: Req) -> None:
+        """Prefill side: pack this request's first beam selection."""
+        group = req.beam_group
+        seed = getattr(req, "pd_beam_seed", None)
+        if group is None or seed is None:
+            return
+        width = group.beam_width
+        idx = req.metadata_buffer_index
+        row = self.cached_tokens[idx]
+        row[7] = int(seed.num_survivors)
+        row[8] = int(seed.num_finished)
+        row[9] = width
+        self.output_ids[idx][1 : 1 + width] = seed.next_tokens[:width].to(
+            dtype=torch.int32, device=self.output_ids.device
+        )
+        self.output_token_logprobs_val[idx][1 : 1 + width] = seed.new_cum_logprobs[
+            :width
+        ].to(dtype=torch.float32, device=self.output_token_logprobs_val.device)
+
+    def get_beam_seed(self, idx: int):
+        """Decode side: rebuild the prefill selection, or None for a normal req."""
+        from sglang.srt.beam_search.joint_select import SelectResult
+
+        row = self.cached_tokens[idx]
+        width = int(row[9].item())
+        if width == 0:
+            return None
+        device = self.output_ids.device
+        num_survivors = int(row[7].item())
+        num_finished = int(row[8].item())
+        next_tokens = self.output_ids[idx][1 : 1 + width].to(
+            dtype=torch.int64, device=device
+        )
+        cum_logprobs = self.output_token_logprobs_val[idx][1 : 1 + width].to(
+            dtype=torch.float32, device=device
+        )
+        empty_i64 = torch.zeros(0, dtype=torch.int64, device=device)
+        empty_f32 = torch.zeros(0, dtype=torch.float32, device=device)
+        return SelectResult(
+            next_tokens=next_tokens,
+            # One frontier row at prefill: every survivor descends from it.
+            parent_idx=torch.zeros(width, dtype=torch.int64, device=device),
+            new_cum_logprobs=cum_logprobs,
+            num_survivors=torch.tensor(num_survivors, dtype=torch.int64, device=device),
+            fin_tokens=empty_i64,
+            fin_parent_idx=empty_i64,
+            fin_cum_logprobs=empty_f32,
+            num_finished=torch.tensor(num_finished, dtype=torch.int64, device=device),
+        )
+
     def get_buf(self, idx: int):
         return (
             self.output_ids[idx].clone(),
@@ -1105,6 +1166,8 @@ class MetadataBuffers:
         self.cached_tokens[req.metadata_buffer_index][4] = image_t
         self.cached_tokens[req.metadata_buffer_index][5] = audio_t
         self.cached_tokens[req.metadata_buffer_index][6] = video_t
+        if req.beam_group is not None:
+            self.set_beam_seed(req)
         if req.return_logprob:
             if req.logprob.output_token_logprobs_val:  # not none or empty list
                 self.output_token_logprobs_val[req.metadata_buffer_index][0] = (

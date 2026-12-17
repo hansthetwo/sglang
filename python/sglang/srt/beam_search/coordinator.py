@@ -53,7 +53,12 @@ from sglang.srt.beam_search.fork import (
     neutral_member_sampling_params,
     remap_kv_mapping,
 )
-from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
+from sglang.srt.beam_search.joint_select import (
+    FinalSelect,
+    SelectResult,
+    joint_select,
+    select_final_topk,
+)
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
@@ -86,6 +91,12 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
+
+# Beam candidates cross PD inside one metadata buffer row. output_ids is
+# 16 wide and slot 0 already carries the handoff token, so 15 slots are
+# left for candidates; a wider beam would need a new RDMA buffer on both
+# roles.
+PD_BEAM_MAX_WIDTH = 15
 
 
 def _rows_topk_logprobs(
@@ -167,8 +178,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
         if not self.spec_algorithm.is_none():
             return "Beam search is not supported with speculative decoding."
-        if get_disagg().disaggregation_mode != "null":
-            return "Beam search is not supported with PD disaggregation."
+        disagg = get_disagg()
+        if disagg.disaggregation_mode != "null":
+            error = self._validate_pd_beam(req, beam_width)
+            if error is not None:
+                return error
         if get_schedule().page_size > 1:
             return "Beam search currently requires --page-size 1."
         if self.dllm_enabled:
@@ -219,7 +233,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             and 2 * beam_width > self.model_config.vocab_size
         ):
             return f"beam_width ({beam_width}) is too large for the vocabulary."
-        if beam_width > self.req_to_token_pool.size:
+        if (
+            get_disagg().disaggregation_mode == "null"
+            and beam_width > self.req_to_token_pool.size
+        ):
             return (
                 f"beam_width ({beam_width}) needs {beam_width} req-to-token slots "
                 f"but the pool holds only {self.req_to_token_pool.size}. Reduce "
@@ -310,6 +327,73 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         req.skip_radix_cache_insert = True
         self._num_live_groups += 1
         return None
+
+    @staticmethod
+    def _validate_pd_beam(req: Req, beam_width: int) -> Optional[str]:
+        """Extra admission checks for a beam request served across PD.
+
+        Prefill runs the first selection and hands it to decode through the
+        metadata buffer, so everything decode needs must already be pinned
+        there -- a request that needs something prefill cannot express is
+        rejected up front rather than half-way through the handoff.
+        """
+        disagg = get_disagg()
+        if not disagg.disaggregation_beam_max_width:
+            return "Beam search is not enabled for PD disaggregation."
+        if beam_width > disagg.disaggregation_beam_max_width:
+            return (
+                f"beam_width ({beam_width}) exceeds "
+                f"--disaggregation-beam-max-width "
+                f"({disagg.disaggregation_beam_max_width})."
+            )
+        if beam_width > PD_BEAM_MAX_WIDTH:
+            return (
+                f"beam_width ({beam_width}) does not fit the PD metadata row "
+                f"(at most {PD_BEAM_MAX_WIDTH})."
+            )
+        # Member rows are spawned on decode, which must own the same row
+        # budget a co-located run would.
+        if req.bootstrap_host is None:
+            return "PD beam search requires a real GPU handoff."
+        return None
+
+    def export_pd_prefill_seed(self, req: Req):
+        """Prefill half: the tick-0 selection decode must replay.
+
+        The relay hook already staged the leader's first selection, so the
+        seed is whatever is pending on the group -- prefill never commits it,
+        which is what keeps the DAG from being built twice.
+        """
+        group = req.beam_group
+        assert group is not None
+        if not group._pending_steps:
+            return None
+        tick, sel = group._pending_steps[0]
+        assert tick == 0, f"PD beam seed must be the prefill tick, got {tick}"
+        if isinstance(sel, FinalSelect):
+            # max_new_tokens == 1: prefill already finished the group, so
+            # there is nothing left for decode to continue.
+            return None
+        return sel
+
+    def restore_pd_seed(self, req: Req, sel: SelectResult) -> None:
+        """Decode half: replay prefill's selection as this group's tick 0.
+
+        Mirrors select_leader_prefill + commit_prefill without touching
+        logits: the frontier and the DAG advance exactly as they would have
+        on prefill, so decode's first decode step continues from the same
+        state a co-located run reaches.
+        """
+        group = req.beam_group
+        assert group is not None
+        assert group.num_generated == 0, "PD beam seed must precede any selection"
+        group.advance_frontier(sel, tick=0)
+        # The spawn and the relay overwrite are decode's job: they need this
+        # engine's req_to_token rows, not prefill's.
+        self._spawn_member_rows(group, req)
+        req.output_ids.append(0)  # length placeholder; the DAG owns history
+        self._stash_next_tokens(group.all_rows, sel.next_tokens[: group.beam_width])
+        self.commit_prefill(req, up_to_tick=0)
 
     def pending_member_rows(self, batch: ScheduleBatch) -> int:
         """Rows admitted-but-not-yet-spawned groups will claim; the admission

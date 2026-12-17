@@ -87,6 +87,14 @@ class Disagg(msgspec.Struct):
             choices=DISAGG_TRANSFER_BACKEND_CHOICES,
         ),
     ] = "mooncake"
+    disaggregation_beam_max_width: A[
+        int,
+        "Enable beam search across PD disaggregation up to this beam width "
+        "(0 disables it). Set the same value on prefill and decode workers. "
+        "Prefill runs the first selection and hands its candidates to decode "
+        "through the metadata buffer, so the width must fit the buffer row "
+        "(at most 15).",
+    ] = 0
     disaggregation_enable_kv_checksum: A[
         bool,
         "Compute an Adler-32 checksum over each request's KV pages on prefill "

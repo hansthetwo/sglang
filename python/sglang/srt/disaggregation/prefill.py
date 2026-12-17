@@ -1510,7 +1510,28 @@ class SchedulerDisaggregationPrefillMixin:
                     advance_logprob_pt(i, req)
                     continue
 
-                req.output_ids.append(next_token_id)
+                if req.beam_group is not None:
+                    # The relay hook already ran this leader's first selection.
+                    # Decode replays it, so prefill must not append the sampled
+                    # token (which joint selection voided) and must not commit
+                    # the group -- that would build the DAG on both engines.
+                    req.pd_beam_seed = self.beam_coordinator.export_pd_prefill_seed(req)
+                    if req.pd_beam_seed is None:
+                        # max_new_tokens == 1, or the relay never staged a
+                        # selection: nothing decode can continue from.
+                        prepare_abort(
+                            req,
+                            "PD beam request finished on prefill without a "
+                            "handoff selection; raise max_new_tokens.",
+                            status_code=HTTPStatus.BAD_REQUEST,
+                        )
+                        if self._retire_aborted_prefill_result(req):
+                            req.time_stats.set_completion_time()
+                            aborted_reqs.append(req)
+                        advance_logprob_pt(i, req)
+                        continue
+                else:
+                    req.output_ids.append(next_token_id)
                 # A prefill-only batch sampled no token for its grammar to accept.
                 if req.grammar is not None and not batch.is_prefill_only:
                     try:

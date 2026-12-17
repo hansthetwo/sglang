@@ -788,6 +788,8 @@ class Req(ReqDllmMixin):
 
         # Beam search overlay: leader and internal members share one BeamGroup.
         self.beam_group = None
+        # PD beam handoff: prefill's first selection, replayed on decode.
+        self.pd_beam_seed = None
 
         # Whether to return pooled hidden states (pre-head transformer output)
         self.return_pooled_hidden_states = return_pooled_hidden_states
